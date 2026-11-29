@@ -1,0 +1,343 @@
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+import numpy as np
+import requests
+from sentence_transformers import SentenceTransformer
+
+# Block any mutating or system-level SQLite commands
+FORBIDDEN_SQL_PATTERN = re.compile(
+    r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|CREATE|REINDEX)\b",
+    re.IGNORECASE,
+)
+
+# Allow standard SELECT queries as well as Common Table Expressions (WITH ... SELECT)
+VALID_START_PATTERN = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
+
+# Domain & SQLite syntax rules injected alongside the schema
+SCHEMA_BUSINESS_RULES = """-- Business & SQLite Rules:
+-- 1. orders.discount_amount is a fixed dollar amount subtracted ONCE per order (NOT a percentage).
+-- 2. Net order revenue = SUM(oi.quantity * oi.unit_price_at_purchase) - o.discount_amount (aggregate per order_id in a CTE first to avoid join duplication).
+-- 3. For share/percentage of total across groups, use a window function: ROUND(100.0 * metric / SUM(metric) OVER (), 2).
+-- 4. When self-joining order_items (oi1, oi2), join products twice (p1 and p2) for each product_id.
+-- 5. Filter WHERE o.status = 'Delivered' whenever a question asks about delivered revenue, sales, or profit."""
+
+
+@dataclass
+class AttemptRecord:
+    attempt: int
+    sql: str
+    success: bool
+    error: Optional[str] = None
+
+
+@dataclass
+class AgentResult:
+    question: str
+    success: bool
+    final_sql: str
+    columns: List[str] = field(default_factory=list)
+    rows: List[tuple] = field(default_factory=list)
+    attempts_used: int = 0
+    retrieved_examples: List[Dict[str, Any]] = field(default_factory=list)
+    trace: List[AttemptRecord] = field(default_factory=list)
+    natural_language_answer: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+class FewShotRetriever:
+    """Embeds only the 'few_shot_pool' split from eval_dataset.json to prevent test leakage."""
+
+    def __init__(self, dataset_path: str = "eval_dataset.json", model_name: str = "all-MiniLM-L6-v2"):
+        with open(dataset_path, "r", encoding="utf-8") as f:
+            full_data = json.load(f)
+
+        self.pool = [item for item in full_data if item.get("split") == "few_shot_pool"]
+        if not self.pool:
+            raise ValueError(f"No items with split='few_shot_pool' found in {dataset_path}")
+
+        self.encoder = SentenceTransformer(model_name)
+        questions = [item["question"] for item in self.pool]
+        self.embeddings = self.encoder.encode(questions, normalize_embeddings=True)
+
+    def retrieve(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+        query_vec = self.encoder.encode([query], normalize_embeddings=True)[0]
+        scores = np.dot(self.embeddings, query_vec)
+        top_indices = np.argsort(scores)[::-1][:top_k]
+
+        results = []
+        for idx in top_indices:
+            item = self.pool[int(idx)]
+            results.append(
+                {
+                    "id": item["id"],
+                    "difficulty": item["difficulty"],
+                    "question": item["question"],
+                    "sql": item["sql"],
+                    "similarity": round(float(scores[int(idx)]), 4),
+                }
+            )
+        return results
+
+
+def make_ollama_llm(
+    model: str = "qwen2.5-coder:3b", base_url: str = "http://localhost:11434"
+) -> Callable[[str, float], str]:
+    """Returns a callable LLM function backed by a local Ollama server."""
+
+    def call_ollama(prompt: str, temperature: float = 0.0) -> str:
+        response = requests.post(
+            f"{base_url}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "keep_alive": "30m",
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": 320,
+                },
+            },
+            timeout=300,
+        )
+        response.raise_for_status()
+        return response.json()["response"]
+
+    return call_ollama
+
+
+def make_gemini_llm(
+    model: str = "gemini-3.5-flash-lite", api_key: Optional[str] = None
+) -> Callable[[str, float], str]:
+    """Returns a callable LLM function backed by the Google GenAI SDK."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key or os.environ.get("GEMINI_API_KEY"))
+
+    def call_gemini(prompt: str, temperature: float = 0.0) -> str:
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=temperature),
+        )
+        return response.text or ""
+
+    return call_gemini
+
+
+class TextToSQLAgent:
+    def __init__(
+        self,
+        db_path: str = "ecommerce.db",
+        schema_path: str = "schema_context.txt",
+        dataset_path: str = "eval_dataset.json",
+        llm_fn: Optional[Callable[..., str]] = None,
+        top_k: int = 3,
+        max_retries: int = 3,
+    ):
+        self.db_path = db_path
+        self.top_k = top_k
+        self.max_retries = max_retries
+        self.llm_fn = llm_fn or make_ollama_llm()
+        self.schema_context = self._load_schema(schema_path)
+        self.retriever = FewShotRetriever(dataset_path=dataset_path)
+
+    def _call_llm(self, prompt: str, temperature: float = 0.0) -> str:
+        """Supports both (prompt, temperature) and legacy (prompt) callables."""
+        try:
+            return self.llm_fn(prompt, temperature)
+        except TypeError:
+            return self.llm_fn(prompt)
+
+    def _load_schema(self, schema_path: str) -> str:
+        if os.path.exists(schema_path):
+            with open(schema_path, "r", encoding="utf-8") as f:
+                raw_schema = f.read()
+        else:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            cursor = conn.cursor()
+            tables = cursor.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchall()
+            blocks = []
+            for name, ddl in tables:
+                samples = cursor.execute(f"SELECT * FROM {name} LIMIT 3;").fetchall()
+                blocks.append(f"{ddl};\n-- Sample rows: {samples}")
+            conn.close()
+            raw_schema = "\n\n".join(blocks)
+
+        return f"{SCHEMA_BUSINESS_RULES}\n\n{raw_schema}"
+
+    @staticmethod
+    def _clean_sql(raw_output: str) -> str:
+        """Extracts clean SQL if the LLM wraps output in markdown fences or prose."""
+        text = raw_output.strip()
+        fenced = re.search(r"```(?:sql)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced.group(1).strip()
+
+        match = re.search(r"\b(WITH|SELECT)\b", text, re.IGNORECASE)
+        if match and match.start() > 0:
+            text = text[match.start():].strip()
+
+        return text
+
+    @staticmethod
+    def _validate_read_only(sql: str) -> None:
+        if not sql:
+            raise ValueError("LLM returned an empty SQL string.")
+        if FORBIDDEN_SQL_PATTERN.search(sql):
+            raise ValueError(f"Security guardrail blocked forbidden SQL keyword in query: {sql}")
+        if not VALID_START_PATTERN.match(sql):
+            raise ValueError(f"Query must start with SELECT or WITH (CTE). Got: {sql}")
+
+    def _build_initial_prompt(self, question: str, examples: List[Dict[str, Any]]) -> str:
+        few_shot_block = ""
+        if examples:
+            formatted = []
+            for ex in examples:
+                formatted.append(f"Question: {ex['question']}\nSQL: {ex['sql']}")
+            few_shot_block = (
+                "\n### Reference Examples (Similar Verified Queries)\n"
+                + "\n\n".join(formatted)
+                + "\n"
+            )
+
+        return (
+            "You are an expert SQLite data engineer. Convert the user's natural-language question "
+            "into a single, accurate SQLite query using ONLY the tables and columns in the schema below.\n\n"
+            "Rules:\n"
+            "1. Output ONLY raw executable SQLite SQL—no markdown fences, no explanations.\n"
+            "2. Use SQLite date functions such as strftime('%Y', col) or julianday(col).\n"
+            "3. Match exact categorical string values shown in the schema comments.\n"
+            "4. Follow all Business & SQLite Rules listed at the top of the schema.\n"
+            "5. Include deterministic ORDER BY tie-breakers when ranking or limiting rows.\n\n"
+            f"### Database Schema\n{self.schema_context}\n"
+            f"{few_shot_block}\n"
+            f"### Target Question\nQuestion: {question}\nSQL:"
+        )
+
+    def _build_repair_prompt(self, base_prompt: str, trace: List[AttemptRecord]) -> str:
+        history_blocks = []
+        for rec in trace:
+            history_blocks.append(
+                f"--- Failed Attempt {rec.attempt} ---\n"
+                f"Generated SQL:\n{rec.sql}\n"
+                f"Execution Error:\n{rec.error}"
+            )
+        return (
+            f"{base_prompt}\n\n"
+            "Your previous SQL attempt(s) failed to execute in SQLite. Do NOT repeat the same SQL. "
+            "Analyze the exact error message(s) below, fix the syntax, table join, or column reference, "
+            "and return ONLY the corrected SQLite query.\n\n"
+            + "\n\n".join(history_blocks)
+            + "\n\nCorrected SQL:"
+        )
+
+    def _execute_read_only(self, sql: str) -> tuple[List[str], List[tuple]]:
+        self._validate_read_only(sql)
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            cursor = conn.cursor()
+            cursor.execute(sql)
+            rows = cursor.fetchall()
+            columns = [desc[0] for desc in cursor.description] if cursor.description else []
+            return columns, rows
+        finally:
+            conn.close()
+
+    def _summarize_answer(self, question: str, sql: str, columns: List[str], rows: List[tuple]) -> str:
+        preview_rows = rows[:15]
+        prompt = (
+            "Summarize the SQL query result in 1-3 clear, concise sentences answering the user's question. "
+            "Copy numbers verbatim from the rows without altering decimal places or comma positions.\n\n"
+            f"Question: {question}\n"
+            f"Executed SQL: {sql}\n"
+            f"Columns: {columns}\n"
+            f"Rows (showing {len(preview_rows)} of {len(rows)}): {preview_rows}\n\n"
+            "Answer:"
+        )
+        return self._call_llm(prompt, temperature=0.0).strip()
+
+    def ask(
+        self,
+        question: str,
+        use_few_shot: bool = True,
+        max_retries: Optional[int] = None,
+        generate_summary: bool = False,
+    ) -> AgentResult:
+        retries = max_retries if max_retries is not None else self.max_retries
+        retrieved = self.retriever.retrieve(question, top_k=self.top_k) if use_few_shot else []
+        base_prompt = self._build_initial_prompt(question, retrieved)
+
+        trace: List[AttemptRecord] = []
+        last_sql = ""
+
+        for attempt in range(1, retries + 1):
+            prompt = base_prompt if attempt == 1 else self._build_repair_prompt(base_prompt, trace)
+            # Bump temperature on retries so the model explores alternative joins/syntax after an error
+            temp = 0.0 if attempt == 1 else 0.35
+            raw_response = self._call_llm(prompt, temperature=temp)
+            sql = self._clean_sql(raw_response)
+            last_sql = sql
+
+            try:
+                columns, rows = self._execute_read_only(sql)
+                trace.append(AttemptRecord(attempt=attempt, sql=sql, success=True))
+
+                summary = None
+                if generate_summary:
+                    summary = self._summarize_answer(question, sql, columns, rows)
+
+                return AgentResult(
+                    question=question,
+                    success=True,
+                    final_sql=sql,
+                    columns=columns,
+                    rows=rows,
+                    attempts_used=attempt,
+                    retrieved_examples=retrieved,
+                    trace=trace,
+                    natural_language_answer=summary,
+                )
+            except (sqlite3.Error, sqlite3.Warning, ValueError) as err:
+                trace.append(AttemptRecord(attempt=attempt, sql=sql, success=False, error=str(err)))
+
+        return AgentResult(
+            question=question,
+            success=False,
+            final_sql=last_sql,
+            attempts_used=retries,
+            retrieved_examples=retrieved,
+            trace=trace,
+            error_message=trace[-1].error if trace else "Unknown execution failure",
+        )
+
+
+if __name__ == "__main__":
+    llm = make_ollama_llm(model="qwen2.5-coder:3b")
+
+    agent = TextToSQLAgent(
+        db_path="ecommerce.db",
+        schema_path="schema_context.txt",
+        dataset_path="eval_dataset.json",
+        llm_fn=llm,
+        top_k=3,
+        max_retries=3,
+    )
+
+    sample_q = "What are the top 3 categories by total delivered revenue in 2025?"
+    result = agent.ask(sample_q, use_few_shot=True, generate_summary=True)
+
+    print(f"Question      : {result.question}")
+    print(f"Success       : {result.success} (Attempts: {result.attempts_used})")
+    print(f"Retrieved IDs : {[ex['id'] for ex in result.retrieved_examples]}")
+    print(f"Final SQL     :\n{result.final_sql}\n")
+    print(f"Columns       : {result.columns}")
+    print(f"Rows          : {result.rows}")
+    print(f"Summary       : {result.natural_language_answer}")

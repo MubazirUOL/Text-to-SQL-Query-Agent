@@ -1,0 +1,101 @@
+-- SQLite E-Commerce Database Schema & Sample Context
+
+-- All dates follow ISO-8601 format: YYYY-MM-DD
+
+CREATE TABLE customers (
+            customer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            country TEXT NOT NULL,
+            city TEXT NOT NULL,
+            loyalty_tier TEXT NOT NULL CHECK (loyalty_tier IN ('Bronze', 'Silver', 'Gold', 'Platinum')),
+            signup_date TEXT NOT NULL
+        );
+-- Distinct loyalty_tier values: ['Bronze', 'Gold', 'Silver', 'Platinum']
+-- Distinct country values: ['Canada', 'Germany', 'UK', 'USA', 'UAE', 'Australia']
+-- Columns: ['customer_id', 'full_name', 'email', 'country', 'city', 'loyalty_tier', 'signup_date']
+--   (1, 'Victoria Wyatt', 'user1_jamesshawn@yahoo.com', 'Canada', 'Toronto', 'Bronze', '2024-09-09')
+--   (2, 'Daniel Adams', 'user2_lynchgeorge@hotmail.com', 'Germany', 'Berlin', 'Gold', '2025-01-15')
+--   (3, 'James Mayo', 'user3_gabriellecameron@gmail.com', 'UK', 'Birmingham', 'Bronze', '2024-12-21')
+
+CREATE TABLE categories (
+            category_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category_name TEXT UNIQUE NOT NULL,
+            department TEXT NOT NULL
+        );
+-- Distinct department values: ['Electronics', 'Fashion', 'Home & Living', 'Sports']
+-- Columns: ['category_id', 'category_name', 'department']
+--   (1, 'Laptops & Computers', 'Electronics')
+--   (2, 'Smartphones & Tablets', 'Electronics')
+--   (3, 'Audio & Headphones', 'Electronics')
+
+CREATE TABLE suppliers (
+            supplier_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            supplier_name TEXT NOT NULL,
+            country TEXT NOT NULL,
+            lead_time_days INTEGER NOT NULL
+        );
+-- Columns: ['supplier_id', 'supplier_name', 'country', 'lead_time_days']
+--   (1, 'Rodriguez, Figueroa and Sanchez Supply', 'UK', 6)
+--   (2, 'Doyle Ltd Supply', 'USA', 26)
+--   (3, 'Mcclain, Miller and Henderson Supply', 'China', 10)
+
+CREATE TABLE products (
+            product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_name TEXT NOT NULL,
+            category_id INTEGER NOT NULL,
+            supplier_id INTEGER NOT NULL,
+            unit_price REAL NOT NULL,
+            cost_price REAL NOT NULL,
+            stock_quantity INTEGER NOT NULL,
+            FOREIGN KEY (category_id) REFERENCES categories(category_id),
+            FOREIGN KEY (supplier_id) REFERENCES suppliers(supplier_id)
+        );
+-- Columns: ['product_id', 'product_name', 'category_id', 'supplier_id', 'unit_price', 'cost_price', 'stock_quantity']
+--   (1, 'ProBook Laptop (Standard)', 1, 11, 1593.75, 901.05, 30)
+--   (2, 'ProBook Laptop (Pro)', 1, 11, 1939.82, 1140.26, 98)
+--   (3, 'ProBook Laptop (Lite)', 1, 4, 2078.9, 1199.39, 210)
+
+CREATE TABLE orders (
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            order_date TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('Delivered', 'Shipped', 'Processing', 'Cancelled', 'Returned')),
+            shipping_cost REAL NOT NULL,
+            discount_amount REAL NOT NULL DEFAULT 0.0,
+            FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+        );
+-- Distinct status values: ['Delivered', 'Processing', 'Cancelled', 'Returned', 'Shipped']
+-- Columns: ['order_id', 'customer_id', 'order_date', 'status', 'shipping_cost', 'discount_amount']
+--   (1, 231, '2026-03-16', 'Delivered', 9.99, 0.0)
+--   (2, 156, '2026-06-26', 'Delivered', 9.99, 25.0)
+--   (3, 283, '2026-01-03', 'Delivered', 9.99, 0.0)
+
+CREATE TABLE order_items (
+            order_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL,
+            unit_price_at_purchase REAL NOT NULL,
+            FOREIGN KEY (order_id) REFERENCES orders(order_id),
+            FOREIGN KEY (product_id) REFERENCES products(product_id)
+        );
+-- Columns: ['order_item_id', 'order_id', 'product_id', 'quantity', 'unit_price_at_purchase']
+--   (1, 1, 17, 1, 995.46)
+--   (2, 1, 56, 2, 185.69)
+--   (3, 2, 45, 3, 103.41)
+
+CREATE TABLE reviews (
+            review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+            review_date TEXT NOT NULL,
+            verified_purchase INTEGER NOT NULL CHECK (verified_purchase IN (0, 1)),
+            FOREIGN KEY (product_id) REFERENCES products(product_id),
+            FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+        );
+-- Columns: ['review_id', 'product_id', 'customer_id', 'rating', 'review_date', 'verified_purchase']
+--   (1, 5, 254, 2, '2025-09-15', 1)
+--   (2, 32, 290, 4, '2025-11-14', 1)
+--   (3, 22, 146, 3, '2026-01-07', 1)
