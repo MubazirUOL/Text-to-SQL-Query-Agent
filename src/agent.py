@@ -1,13 +1,26 @@
 import json
 import os
+
+# Force offline mode for cached Hugging Face models to prevent ~45s network retry stalls
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import requests
 from sentence_transformers import SentenceTransformer
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+
+DEFAULT_DB_PATH = str(DATA_DIR / "ecommerce.db")
+DEFAULT_SCHEMA_PATH = str(DATA_DIR / "schema_context.txt")
+DEFAULT_DATASET_PATH = str(DATA_DIR / "eval_dataset.json")
 
 # Block any mutating or system-level SQLite commands
 FORBIDDEN_SQL_PATTERN = re.compile(
@@ -52,7 +65,11 @@ class AgentResult:
 class FewShotRetriever:
     """Embeds only the 'few_shot_pool' split from eval_dataset.json to prevent test leakage."""
 
-    def __init__(self, dataset_path: str = "eval_dataset.json", model_name: str = "all-MiniLM-L6-v2"):
+    def __init__(
+        self,
+        dataset_path: str = DEFAULT_DATASET_PATH,
+        model_name: str = "all-MiniLM-L6-v2",
+    ):
         with open(dataset_path, "r", encoding="utf-8") as f:
             full_data = json.load(f)
 
@@ -60,7 +77,14 @@ class FewShotRetriever:
         if not self.pool:
             raise ValueError(f"No items with split='few_shot_pool' found in {dataset_path}")
 
-        self.encoder = SentenceTransformer(model_name)
+        try:
+            self.encoder = SentenceTransformer(model_name, local_files_only=True)
+        except Exception:
+            # Fallback to online download if running on a brand-new PC without local cache
+            os.environ["HF_HUB_OFFLINE"] = "0"
+            os.environ["TRANSFORMERS_OFFLINE"] = "0"
+            self.encoder = SentenceTransformer(model_name)
+
         questions = [item["question"] for item in self.pool]
         self.embeddings = self.encoder.encode(questions, normalize_embeddings=True)
 
@@ -133,9 +157,9 @@ def make_gemini_llm(
 class TextToSQLAgent:
     def __init__(
         self,
-        db_path: str = "ecommerce.db",
-        schema_path: str = "schema_context.txt",
-        dataset_path: str = "eval_dataset.json",
+        db_path: str = DEFAULT_DB_PATH,
+        schema_path: str = DEFAULT_SCHEMA_PATH,
+        dataset_path: str = DEFAULT_DATASET_PATH,
         llm_fn: Optional[Callable[..., str]] = None,
         top_k: int = 3,
         max_retries: int = 3,
@@ -323,9 +347,9 @@ if __name__ == "__main__":
     llm = make_ollama_llm(model="qwen2.5-coder:3b")
 
     agent = TextToSQLAgent(
-        db_path="ecommerce.db",
-        schema_path="schema_context.txt",
-        dataset_path="eval_dataset.json",
+        db_path=DEFAULT_DB_PATH,
+        schema_path=DEFAULT_SCHEMA_PATH,
+        dataset_path=DEFAULT_DATASET_PATH,
         llm_fn=llm,
         top_k=3,
         max_retries=3,

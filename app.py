@@ -1,9 +1,10 @@
 import os
 import sqlite3
+from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from agent import TextToSQLAgent, make_gemini_llm, make_ollama_llm
+from src.agent import TextToSQLAgent, make_gemini_llm, make_ollama_llm
 
 st.set_page_config(
     page_title="Text-to-SQL Query Agent",
@@ -11,9 +12,12 @@ st.set_page_config(
     layout="wide",
 )
 
-DB_PATH = "ecommerce.db"
-SCHEMA_PATH = "schema_context.txt"
-DATASET_PATH = "eval_dataset.json"
+PROJECT_ROOT = Path(__file__).resolve().parent
+DATA_DIR = PROJECT_ROOT / "data"
+
+DB_PATH = str(DATA_DIR / "ecommerce.db")
+SCHEMA_PATH = str(DATA_DIR / "schema_context.txt")
+DATASET_PATH = str(DATA_DIR / "eval_dataset.json")
 
 
 @st.cache_resource
@@ -66,9 +70,9 @@ with st.sidebar:
     st.divider()
     st.subheader("🗄️ Database Overview")
     if os.path.exists(DB_PATH):
-        st.dataframe(get_table_stats(DB_PATH), hide_index=True, use_container_width=True)
+        st.dataframe(get_table_stats(DB_PATH), hide_index=True, width="stretch")
     else:
-        st.error("ecommerce.db not found. Run build_db.py first.")
+        st.error("data/ecommerce.db not found. Run scripts/build_db.py first.")
 
 
 # --- Main Header & Preset Demo Prompts ---
@@ -93,7 +97,7 @@ question = st.text_area(
     placeholder="e.g., Show monthly delivered revenue in 2025 and the month-over-month change.",
 )
 
-run_clicked = st.button("🚀 Run Text-to-SQL Agent", type="primary", use_container_width=True)
+run_clicked = st.button("🚀 Run Text-to-SQL Agent", type="primary", width="stretch")
 
 if run_clicked and question.strip():
     with st.spinner("Retrieving similar examples, generating SQL, and executing safely..."):
@@ -127,7 +131,7 @@ if run_clicked and question.strip():
         if result.success:
             df = pd.DataFrame(result.rows, columns=result.columns)
             st.subheader(f"Result Table ({len(df)} rows)")
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.dataframe(df, width="stretch", hide_index=True)
 
             # Automatic chart rendering when output has 1 label column + >=1 numeric column
             if len(df) > 1 and len(df.columns) >= 2:

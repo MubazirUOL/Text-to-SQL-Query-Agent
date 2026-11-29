@@ -1,15 +1,27 @@
 import json
 import sqlite3
+import sys
 import time
 from itertools import combinations
+from pathlib import Path
 from typing import Any, List, Tuple
 
 import pandas as pd
-from agent import TextToSQLAgent, make_gemini_llm, make_ollama_llm
 
-DB_PATH = "ecommerce.db"
-DATASET_PATH = "eval_dataset.json"
-OUTPUT_REPORT_PATH = "benchmark_results.json"
+# Ensure project root is on sys.path so `src.agent` imports cleanly from any working directory
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.agent import TextToSQLAgent, make_gemini_llm, make_ollama_llm
+
+DATA_DIR = PROJECT_ROOT / "data"
+RESULTS_DIR = PROJECT_ROOT / "results"
+
+DB_PATH = str(DATA_DIR / "ecommerce.db")
+SCHEMA_PATH = str(DATA_DIR / "schema_context.txt")
+DATASET_PATH = str(DATA_DIR / "eval_dataset.json")
+OUTPUT_REPORT_PATH = str(RESULTS_DIR / "benchmark_results.json")
 
 
 def execute_gold_sql(db_path: str, sql: str) -> List[tuple]:
@@ -140,6 +152,7 @@ def run_ablation_benchmark(agent: TextToSQLAgent) -> None:
     print(report_table.to_string())
     print("==========================================================\n")
 
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     with open(OUTPUT_REPORT_PATH, "w", encoding="utf-8") as f:
         json.dump(all_records, f, indent=2)
     print(f"Saved detailed per-question trace and failure analysis to '{OUTPUT_REPORT_PATH}'.")
@@ -150,7 +163,7 @@ if __name__ == "__main__":
 
     sql_agent = TextToSQLAgent(
         db_path=DB_PATH,
-        schema_path="schema_context.txt",
+        schema_path=SCHEMA_PATH,
         dataset_path=DATASET_PATH,
         llm_fn=llm,
         top_k=3,

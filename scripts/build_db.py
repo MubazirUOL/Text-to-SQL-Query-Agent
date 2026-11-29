@@ -2,6 +2,7 @@ import os
 import random
 import sqlite3
 from datetime import date, timedelta
+from pathlib import Path
 from faker import Faker
 
 # Deterministic seeding so all 3 team members get identical query results
@@ -10,8 +11,11 @@ random.seed(SEED)
 fake = Faker()
 Faker.seed(SEED)
 
-DB_PATH = "ecommerce.db"
-SCHEMA_OUTPUT_PATH = "schema_context.txt"
+# Resolve paths relative to project root regardless of where the script is invoked
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+DB_PATH = str(DATA_DIR / "ecommerce.db")
+SCHEMA_OUTPUT_PATH = str(DATA_DIR / "schema_context.txt")
 
 
 def create_tables(cursor: sqlite3.Cursor) -> None:
@@ -361,6 +365,7 @@ def verify_database(db_path: str) -> None:
 
 
 if __name__ == "__main__":
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     if os.path.exists(DB_PATH):
         os.remove(DB_PATH)
 
