@@ -83,15 +83,18 @@ def run_ablation_benchmark(agent: TextToSQLAgent) -> None:
     print(f"Loaded {len(test_items)} held-out test queries from '{DATASET_PATH}'.\n")
 
     configs = [
-        {"name": "1_Zero_Shot_Baseline", "use_few_shot": False, "max_retries": 1},
-        {"name": "2_Few_Shot_Only", "use_few_shot": True, "max_retries": 1},
-        {"name": "3_Full_Self_Healing_Agent", "use_few_shot": True, "max_retries": 3},
+        {"name": "1_Zero_Shot_Baseline", "use_few_shot": False, "max_retries": 1, "semantic_audit": False},
+        {"name": "2_Few_Shot_Only", "use_few_shot": True, "max_retries": 1, "semantic_audit": False},
+        {"name": "3_Syntax_Self_Healing", "use_few_shot": True, "max_retries": 3, "semantic_audit": False},
+        {"name": "4_Semantic_Self_Healing", "use_few_shot": True, "max_retries": 3, "semantic_audit": True},
     ]
 
     all_records = []
 
     for cfg in configs:
         print(f"=== Running Configuration: {cfg['name']} ===")
+        agent.enable_semantic_audit = cfg["semantic_audit"]
+
         for item in test_items:
             gold_rows = execute_gold_sql(DB_PATH, item["sql"])
 
@@ -159,14 +162,15 @@ def run_ablation_benchmark(agent: TextToSQLAgent) -> None:
 
 
 if __name__ == "__main__":
-    llm = make_ollama_llm(model="qwen2.5-coder:3b")
+    llm = make_ollama_llm(model="qwen2.5-coder:3b", num_predict=700)
 
     sql_agent = TextToSQLAgent(
         db_path=DB_PATH,
         schema_path=SCHEMA_PATH,
         dataset_path=DATASET_PATH,
         llm_fn=llm,
-        top_k=3,
+        top_k=2,
         max_retries=3,
+        enable_semantic_audit=True,
     )
     run_ablation_benchmark(sql_agent)

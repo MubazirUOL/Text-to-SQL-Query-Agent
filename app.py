@@ -21,11 +21,18 @@ DATASET_PATH = str(DATA_DIR / "eval_dataset.json")
 
 
 @st.cache_resource
-def load_agent(backend: str, model_name: str, api_key: str, top_k: int, max_retries: int) -> TextToSQLAgent:
+def load_agent(
+    backend: str,
+    model_name: str,
+    api_key: str,
+    top_k: int,
+    max_retries: int,
+    enable_semantic_audit: bool,
+) -> TextToSQLAgent:
     if backend == "Gemini API":
         llm_fn = make_gemini_llm(model=model_name, api_key=api_key or None)
     else:
-        llm_fn = make_ollama_llm(model=model_name)
+        llm_fn = make_ollama_llm(model=model_name, num_predict=700)
 
     return TextToSQLAgent(
         db_path=DB_PATH,
@@ -34,6 +41,7 @@ def load_agent(backend: str, model_name: str, api_key: str, top_k: int, max_retr
         llm_fn=llm_fn,
         top_k=top_k,
         max_retries=max_retries,
+        enable_semantic_audit=enable_semantic_audit,
     )
 
 
@@ -63,8 +71,9 @@ with st.sidebar:
     st.divider()
     st.subheader("🧪 Ablation Controls")
     use_few_shot = st.toggle("Enable Dynamic Few-Shot Retrieval", value=True)
-    top_k = st.slider("Retrieved Examples (top_k)", min_value=1, max_value=5, value=3, disabled=not use_few_shot)
+    top_k = st.slider("Retrieved Examples (top_k)", min_value=1, max_value=5, value=2, disabled=not use_few_shot)
     max_retries = st.slider("Self-Healing Max Attempts", min_value=1, max_value=4, value=3)
+    enable_semantic_audit = st.toggle("Enable Semantic Business-Rule Audit", value=True, disabled=max_retries <= 1)
     generate_summary = st.toggle("Generate Natural Language Answer", value=True)
 
     st.divider()
@@ -77,7 +86,7 @@ with st.sidebar:
 
 # --- Main Header & Preset Demo Prompts ---
 st.title("🗄️ Self-Healing Text-to-SQL Query Agent")
-st.caption("Semantic Few-Shot Retrieval (`all-MiniLM-L6-v2`) + Read-Only SQLite Execution + Automated Error Repair")
+st.caption("Semantic Few-Shot Retrieval (`all-MiniLM-L6-v2`) + Read-Only SQLite Execution + Semantic Error Repair")
 
 preset_questions = [
     "Custom question...",
@@ -101,7 +110,14 @@ run_clicked = st.button("🚀 Run Text-to-SQL Agent", type="primary", width="str
 
 if run_clicked and question.strip():
     with st.spinner("Retrieving similar examples, generating SQL, and executing safely..."):
-        agent = load_agent(backend, model_name, api_key, top_k, max_retries)
+        agent = load_agent(
+            backend,
+            model_name,
+            api_key,
+            top_k,
+            max_retries,
+            enable_semantic_audit if max_retries > 1 else False,
+        )
         result = agent.ask(
             question=question.strip(),
             use_few_shot=use_few_shot,
@@ -151,7 +167,7 @@ if run_clicked and question.strip():
             with st.expander(f"Attempt {step.attempt} — {status_label}", expanded=True):
                 st.code(step.sql, language="sql")
                 if step.error:
-                    st.error(f"SQLite / Guardrail Error: {step.error}")
+                    st.error(f"SQLite / Semantic Audit Error: {step.error}")
 
     with tab_retrieval:
         if not result.retrieved_examples:

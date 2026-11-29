@@ -33,11 +33,12 @@ VALID_START_PATTERN = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
 
 # Domain & SQLite syntax rules injected alongside the schema
 SCHEMA_BUSINESS_RULES = """-- Business & SQLite Rules:
--- 1. orders.discount_amount is a fixed dollar amount subtracted ONCE per order (NOT a percentage).
+-- 1. orders.discount_amount is a fixed dollar amount subtracted ONCE per order (NOT a percentage; never write 1 - discount_amount).
 -- 2. Net order revenue = SUM(oi.quantity * oi.unit_price_at_purchase) - o.discount_amount (aggregate per order_id in a CTE first to avoid join duplication).
 -- 3. For share/percentage of total across groups, use a window function: ROUND(100.0 * metric / SUM(metric) OVER (), 2).
 -- 4. When self-joining order_items (oi1, oi2), join products twice (p1 and p2) for each product_id.
--- 5. Filter WHERE o.status = 'Delivered' whenever a question asks about delivered revenue, sales, or profit."""
+-- 5. Filter WHERE o.status = 'Delivered' whenever a question asks about delivered revenue, sales, or profit.
+-- 6. To compare a row against a group average (e.g., unit_price > category average), use a correlated subquery in WHERE, NOT HAVING without GROUP BY."""
 
 
 @dataclass
@@ -80,7 +81,6 @@ class FewShotRetriever:
         try:
             self.encoder = SentenceTransformer(model_name, local_files_only=True)
         except Exception:
-            # Fallback to online download if running on a brand-new PC without local cache
             os.environ["HF_HUB_OFFLINE"] = "0"
             os.environ["TRANSFORMERS_OFFLINE"] = "0"
             self.encoder = SentenceTransformer(model_name)
@@ -88,7 +88,7 @@ class FewShotRetriever:
         questions = [item["question"] for item in self.pool]
         self.embeddings = self.encoder.encode(questions, normalize_embeddings=True)
 
-    def retrieve(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    def retrieve(self, query: str, top_k: int = 2) -> List[Dict[str, Any]]:
         query_vec = self.encoder.encode([query], normalize_embeddings=True)[0]
         scores = np.dot(self.embeddings, query_vec)
         top_indices = np.argsort(scores)[::-1][:top_k]
@@ -109,7 +109,9 @@ class FewShotRetriever:
 
 
 def make_ollama_llm(
-    model: str = "qwen2.5-coder:3b", base_url: str = "http://localhost:11434"
+    model: str = "qwen2.5-coder:3b",
+    base_url: str = "http://localhost:11434",
+    num_predict: int = 700,
 ) -> Callable[[str, float], str]:
     """Returns a callable LLM function backed by a local Ollama server."""
 
@@ -123,7 +125,7 @@ def make_ollama_llm(
                 "keep_alive": "30m",
                 "options": {
                     "temperature": temperature,
-                    "num_predict": 320,
+                    "num_predict": num_predict,
                 },
             },
             timeout=300,
@@ -161,12 +163,14 @@ class TextToSQLAgent:
         schema_path: str = DEFAULT_SCHEMA_PATH,
         dataset_path: str = DEFAULT_DATASET_PATH,
         llm_fn: Optional[Callable[..., str]] = None,
-        top_k: int = 3,
+        top_k: int = 2,
         max_retries: int = 3,
+        enable_semantic_audit: bool = True,
     ):
         self.db_path = db_path
         self.top_k = top_k
         self.max_retries = max_retries
+        self.enable_semantic_audit = enable_semantic_audit
         self.llm_fn = llm_fn or make_ollama_llm()
         self.schema_context = self._load_schema(schema_path)
         self.retriever = FewShotRetriever(dataset_path=dataset_path)
@@ -220,6 +224,71 @@ class TextToSQLAgent:
         if not VALID_START_PATTERN.match(sql):
             raise ValueError(f"Query must start with SELECT or WITH (CTE). Got: {sql}")
 
+    @staticmethod
+    def _audit_semantics(question: str, sql: str, rows: List[tuple]) -> Optional[str]:
+        """
+        Detects silent semantic and business-rule errors on queries that execute without SQLite crashes.
+        Returns a targeted diagnostic critique if a flaw is found, otherwise None.
+        """
+        q_lower = question.lower()
+        sql_upper = sql.upper()
+
+        # 1. Unexpected empty result set
+        allows_empty = any(
+            w in q_lower
+            for w in ["zero", "never", "no ", "none", "without", "0 ", "inactive", "churned"]
+        )
+        if len(rows) == 0 and not allows_empty:
+            return (
+                "Semantic Audit Warning: Query executed with 0 rows. Check exact string casing "
+                "(e.g., 'Delivered', 'Platinum', 'Electronics'), date filters (strftime('%Y', ...)), "
+                "or overly restrictive JOIN/WHERE conditions."
+            )
+
+        # 2. Missing 'Delivered' status filter when question asks for delivered metrics
+        if "delivered" in q_lower and "'DELIVERED'" not in sql_upper:
+            return (
+                "Semantic Audit Warning: The question asks specifically about delivered orders, "
+                "but the SQL is missing `WHERE o.status = 'Delivered'`."
+            )
+
+        # 3. Treating flat dollar discount_amount as a percentage
+        if re.search(r"1\s*-\s*(?:\w+\.)?discount_amount", sql, re.IGNORECASE) or re.search(
+            r"discount_amount\s*/\s*100", sql, re.IGNORECASE
+        ):
+            return (
+                "Semantic Audit Warning: `orders.discount_amount` is a flat dollar amount, NOT a percentage. "
+                "Subtract `o.discount_amount` directly instead of multiplying by `(1 - discount_amount)`."
+            )
+
+        # 4. Subtracting order-level discount_amount directly on joined order_items without CTE/order grouping
+        if (
+            "DISCOUNT_AMOUNT" in sql_upper
+            and "ORDER_ITEMS" in sql_upper
+            and "WITH " not in sql_upper
+        ):
+            return (
+                "Semantic Audit Warning: Subtracting `o.discount_amount` directly while joined to `order_items` "
+                "multiplies the order discount across every line item. Aggregate `SUM(oi.quantity * oi.unit_price_at_purchase) - o.discount_amount` "
+                "grouped by `o.order_id` inside a CTE first."
+            )
+
+        # 5. Share / percentage of total across groups missing window function OVER ()
+        if ("share" in q_lower or "percentage of total" in q_lower) and "OVER" not in sql_upper:
+            return (
+                "Semantic Audit Warning: Calculating share/percentage of total requires a window function "
+                "denominator: `ROUND(100.0 * metric / SUM(metric) OVER (), 2)`."
+            )
+
+        # 6. Using HAVING with an aggregate when there is no GROUP BY (e.g., comparing unit_price > AVG(unit_price))
+        if "HAVING" in sql_upper and "GROUP BY" not in sql_upper:
+            return (
+                "Semantic Audit Warning: `HAVING` cannot be used without `GROUP BY`. To compare a row value "
+                "against a category/group average, use a correlated subquery in `WHERE`."
+            )
+
+        return None
+
     def _build_initial_prompt(self, question: str, examples: List[Dict[str, Any]]) -> str:
         few_shot_block = ""
         if examples:
@@ -252,13 +321,12 @@ class TextToSQLAgent:
             history_blocks.append(
                 f"--- Failed Attempt {rec.attempt} ---\n"
                 f"Generated SQL:\n{rec.sql}\n"
-                f"Execution Error:\n{rec.error}"
+                f"Issue Detected:\n{rec.error}"
             )
         return (
             f"{base_prompt}\n\n"
-            "Your previous SQL attempt(s) failed to execute in SQLite. Do NOT repeat the same SQL. "
-            "Analyze the exact error message(s) below, fix the syntax, table join, or column reference, "
-            "and return ONLY the corrected SQLite query.\n\n"
+            "Your previous SQL attempt(s) had a syntax, schema, or business-rule error. "
+            "Do NOT repeat the same SQL. Fix the exact issue described below and return ONLY the corrected SQLite query.\n\n"
             + "\n\n".join(history_blocks)
             + "\n\nCorrected SQL:"
         )
@@ -275,8 +343,19 @@ class TextToSQLAgent:
         finally:
             conn.close()
 
+    @staticmethod
+    def _format_rows_for_summary(rows: List[tuple]) -> List[tuple]:
+        """Pre-formats floats deterministically in Python to prevent LLM comma/decimal hallucinations."""
+        formatted_rows = []
+        for row in rows:
+            formatted_row = tuple(
+                f"{cell:,.2f}" if isinstance(cell, float) else cell for cell in row
+            )
+            formatted_rows.append(formatted_row)
+        return formatted_rows
+
     def _summarize_answer(self, question: str, sql: str, columns: List[str], rows: List[tuple]) -> str:
-        preview_rows = rows[:15]
+        preview_rows = self._format_rows_for_summary(rows[:15])
         prompt = (
             "Summarize the SQL query result in 1-3 clear, concise sentences answering the user's question. "
             "Copy numbers verbatim from the rows without altering decimal places or comma positions.\n\n"
@@ -312,6 +391,16 @@ class TextToSQLAgent:
 
             try:
                 columns, rows = self._execute_read_only(sql)
+
+                # Run semantic & business-rule audit if retries remain
+                if self.enable_semantic_audit and attempt < retries:
+                    critique = self._audit_semantics(question, sql, rows)
+                    if critique:
+                        trace.append(
+                            AttemptRecord(attempt=attempt, sql=sql, success=False, error=critique)
+                        )
+                        continue
+
                 trace.append(AttemptRecord(attempt=attempt, sql=sql, success=True))
 
                 summary = None
@@ -351,8 +440,9 @@ if __name__ == "__main__":
         schema_path=DEFAULT_SCHEMA_PATH,
         dataset_path=DEFAULT_DATASET_PATH,
         llm_fn=llm,
-        top_k=3,
+        top_k=2,
         max_retries=3,
+        enable_semantic_audit=True,
     )
 
     sample_q = "What are the top 3 categories by total delivered revenue in 2025?"

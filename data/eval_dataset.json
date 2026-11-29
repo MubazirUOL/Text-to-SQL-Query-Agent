@@ -208,5 +208,47 @@
     "split": "eval_test",
     "question": "Calculate each supplier's realized gross profit (sum of (unit_price_at_purchase - cost_price) * quantity) on delivered orders, and show their share percentage of total company profit.",
     "sql": "WITH supplier_profit AS (SELECT s.supplier_id, s.supplier_name, SUM((oi.unit_price_at_purchase - p.cost_price) * oi.quantity) AS gross_profit FROM suppliers s JOIN products p ON s.supplier_id = p.supplier_id JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id WHERE o.status = 'Delivered' GROUP BY s.supplier_id, s.supplier_name) SELECT supplier_name, ROUND(gross_profit, 2) AS gross_profit, ROUND(100.0 * gross_profit / SUM(gross_profit) OVER (), 2) AS profit_share_pct FROM supplier_profit ORDER BY gross_profit DESC, supplier_id ASC;"
+  },
+  {
+    "id": "FH01",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "Calculate the net delivered revenue and percentage share of total net revenue for each customer country.",
+    "sql": "WITH order_totals AS (SELECT o.order_id, o.customer_id, SUM(oi.quantity * oi.unit_price_at_purchase) - o.discount_amount AS net_revenue FROM orders o JOIN order_items oi ON o.order_id = oi.order_id WHERE o.status = 'Delivered' GROUP BY o.order_id, o.customer_id, o.discount_amount), country_rev AS (SELECT c.country, ROUND(SUM(ot.net_revenue), 2) AS net_revenue FROM order_totals ot JOIN customers c ON ot.customer_id = c.customer_id GROUP BY c.country) SELECT country, net_revenue, ROUND(100.0 * net_revenue / SUM(net_revenue) OVER (), 2) AS revenue_share_pct FROM country_rev ORDER BY net_revenue DESC, country ASC;"
+  },
+  {
+    "id": "FH02",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "Find the top 2 highest-spending customers within each loyalty tier based on net delivered order value.",
+    "sql": "WITH order_net AS (SELECT o.order_id, o.customer_id, SUM(oi.quantity * oi.unit_price_at_purchase) - o.discount_amount AS net_order_value FROM orders o JOIN order_items oi ON o.order_id = oi.order_id WHERE o.status = 'Delivered' GROUP BY o.order_id, o.customer_id, o.discount_amount), customer_spend AS (SELECT c.loyalty_tier, c.full_name, ROUND(SUM(onv.net_order_value), 2) AS total_spent, RANK() OVER (PARTITION BY c.loyalty_tier ORDER BY SUM(onv.net_order_value) DESC, c.full_name ASC) AS tier_rank FROM order_net onv JOIN customers c ON onv.customer_id = c.customer_id GROUP BY c.customer_id, c.loyalty_tier, c.full_name) SELECT loyalty_tier, full_name, total_spent, tier_rank FROM customer_spend WHERE tier_rank <= 2 ORDER BY loyalty_tier ASC, tier_rank ASC;"
+  },
+  {
+    "id": "FH03",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "Which 5 pairs of distinct products from different categories are most frequently purchased together in the same delivered order?",
+    "sql": "SELECT p1.product_name AS product_1, p2.product_name AS product_2, COUNT(DISTINCT oi1.order_id) AS co_occurrence_count FROM order_items oi1 JOIN order_items oi2 ON oi1.order_id = oi2.order_id AND oi1.product_id < oi2.product_id JOIN orders o ON oi1.order_id = o.order_id JOIN products p1 ON oi1.product_id = p1.product_id JOIN products p2 ON oi2.product_id = p2.product_id WHERE o.status = 'Delivered' AND p1.category_id <> p2.category_id GROUP BY p1.product_id, p1.product_name, p2.product_id, p2.product_name ORDER BY co_occurrence_count DESC, product_1 ASC, product_2 ASC LIMIT 5;"
+  },
+  {
+    "id": "FH04",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "Show monthly delivered gross revenue in 2025 along with the previous month's revenue and month-over-month percentage growth.",
+    "sql": "WITH monthly_sales AS (SELECT strftime('%Y-%m', o.order_date) AS order_month, ROUND(SUM(oi.quantity * oi.unit_price_at_purchase), 2) AS gross_revenue FROM orders o JOIN order_items oi ON o.order_id = oi.order_id WHERE o.status = 'Delivered' AND strftime('%Y', o.order_date) = '2025' GROUP BY order_month) SELECT order_month, gross_revenue, LAG(gross_revenue) OVER (ORDER BY order_month ASC) AS prev_month_revenue, ROUND(100.0 * (gross_revenue - LAG(gross_revenue) OVER (ORDER BY order_month ASC)) / LAG(gross_revenue) OVER (ORDER BY order_month ASC), 2) AS mom_growth_pct FROM monthly_sales ORDER BY order_month ASC;"
+  },
+  {
+    "id": "FH05",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "List all products whose unit price is strictly higher than the average unit price of their own category, ordered by price difference descending.",
+    "sql": "SELECT p.product_name, c.category_name, p.unit_price, ROUND((SELECT AVG(p2.unit_price) FROM products p2 WHERE p2.category_id = p.category_id), 2) AS category_avg_price, ROUND(p.unit_price - (SELECT AVG(p2.unit_price) FROM products p2 WHERE p2.category_id = p.category_id), 2) AS price_above_avg FROM products p JOIN categories c ON p.category_id = c.category_id WHERE p.unit_price > (SELECT AVG(p2.unit_price) FROM products p2 WHERE p2.category_id = p.category_id) ORDER BY price_above_avg DESC, p.product_name ASC;"
+  },
+  {
+    "id": "FH06",
+    "difficulty": "Hard",
+    "split": "few_shot_pool",
+    "question": "Calculate the total gross profit and percentage share of total profit for each department from delivered orders.",
+    "sql": "WITH dept_profit AS (SELECT c.department, SUM((oi.unit_price_at_purchase - p.cost_price) * oi.quantity) AS gross_profit FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' GROUP BY c.department) SELECT department, ROUND(gross_profit, 2) AS gross_profit, ROUND(100.0 * gross_profit / SUM(gross_profit) OVER (), 2) AS profit_share_pct FROM dept_profit ORDER BY gross_profit DESC, department ASC;"
   }
 ]
