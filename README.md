@@ -1,6 +1,6 @@
 # 🔍 Self-Healing Text-to-SQL Query Agent
 
-A production-oriented **Text-to-SQL Query Agent** that translates natural-language business questions into safe, executable SQLite queries. Built with **semantic few-shot retrieval**, **execution-guided self-healing retries**, **read-only SQL security guardrails**, and an **interactive Streamlit analytics dashboard**.
+A production-oriented **Text-to-SQL Query Agent** that translates natural-language business questions into safe, executable SQLite queries. Built with **semantic few-shot retrieval**, **syntax + semantic self-healing retries**, **read-only SQL security guardrails**, and an **interactive Streamlit analytics dashboard**.
 
 ---
 
@@ -11,42 +11,45 @@ Natural Language Question
          │
          ▼
 ┌────────────────────────────────────────┐
-│ 1. Semantic Few-Shot Retriever         │  ◄── all-MiniLM-L6-v2 (Cosine Similarity)
-│    Retrieves Top-K verified SQL pairs  │      Strict split isolation ('few_shot_pool')
+│ 1. Semantic Few-Shot Retriever         │  ◄── all-MiniLM-L6-v2 (Offline Cached)
+│    Retrieves Top-2 verified SQL pairs  │      Strict split isolation ('few_shot_pool')
 └────────────────────┬───────────────────┘
                      │
                      ▼
 ┌────────────────────────────────────────┐
 │ 2. Prompt & Schema Context Builder     │  ◄── DDL + Business Rules + Categorical Enums
-│    Constructs grounded SQLite prompt   │      (schema_context.txt)
+│    Constructs grounded SQLite prompt   │      (data/schema_context.txt)
 └────────────────────┬───────────────────┘
                      │
                      ▼
 ┌────────────────────────────────────────┐
-│ 3. SQL Generation (LLM Backend)        │  ◄── Local Ollama (qwen2.5-coder:3b)
+│ 3. SQL Generation (LLM Backend)        │  ◄── Local Ollama (qwen2.5-coder:3b, num_predict=700)
 │    Attempt 1: temp=0.0 (Deterministic) │      or Cloud Gemini API
 │    Attempts 2–3: temp=0.35 (Repair)    │
 └────────────────────┬───────────────────┘
                      │
                      ▼
 ┌────────────────────────────────────────┐
-│ 4. Read-Only Security Guardrail        │  ◄── Regex blocks DROP/DELETE/UPDATE/INSERT/ALTER
-│    & SQLite Execution Sandbox          │      Opens DB in ?mode=ro URI mode
+│ 4. Read-Only Guardrail & SQLite Sandbox│  ◄── Regex blocks DROP/DELETE/UPDATE/INSERT/ALTER
+│    + Deterministic Semantic Rule Audit │      Opens DB in ?mode=ro URI mode
 └──────────┬──────────────────┬──────────┘
-           │ Execution Error  │ Success
+           │ Syntax/Rule Error│ Valid & Audited
            ▼                  ▼
   ┌─────────────────┐  ┌─────────────────────────────┐
-  │ Self-Healing    │  │ Natural-Language Summary    │
-  │ Error Traceback │  │ + Interactive Table & Chart │
-  │ Repair Loop     │  │   (Streamlit Web Dashboard) │
+  │ Self-Healing    │  │ Deterministic Float Grounding│
+  │ Error & Critique│  │ + Interactive Table & Chart  │
+  │ Repair Loop     │  │   (Streamlit Web Dashboard)  │
   └─────────────────┘  └─────────────────────────────┘
 ```
 
 ### Key Features
-* **Leak-Free Dynamic Few-Shot Retrieval:** Embeds a held-out training split (`few_shot_pool`) using `sentence-transformers/all-MiniLM-L6-v2` to retrieve the top-$k$ most structurally similar SQL examples at inference time without contaminating evaluation queries (`eval_test`).
-* **Execution-Guided Self-Healing:** Automatically catches `sqlite3.Error` exceptions and feeds the failed SQL alongside the exact database traceback back into the LLM with bumped sampling temperature ($T = 0.35$) to repair column/join errors across up to 3 attempts.
+* **Leak-Free Dynamic Few-Shot Retrieval:** Embeds a 16-query training pool (`few_shot_pool` inside `data/eval_dataset.json`, including complex CTE, window-function, and self-join examples) using `sentence-transformers/all-MiniLM-L6-v2` with offline Hugging Face model pinning (`HF_HUB_OFFLINE=1`) to retrieve the top-$2$ closest examples without contaminating the 18 held-out test queries (`eval_test`).
+* **Two-Tier Syntax & Semantic Self-Healing:**
+  * **Syntax & Schema Repair:** Catches `sqlite3.Error` exceptions and feeds the failed SQL alongside the database traceback back into the LLM with bumped temperature ($T = 0.35$) across up to 3 attempts.
+  * **Deterministic Business-Rule Audit (`_audit_semantics`):** Inspects executed queries on earlier attempts to catch silent logic flaws before returning—including unexpected `0`-row outputs, missing `status = 'Delivered'` filters, join-duplicated order discounts (`discount_amount`), missing `OVER ()` window denominators, and invalid `HAVING` clauses without `GROUP BY`.
 * **Defense-in-Depth Read-Only Security:** Enforces regex validation (blocking mutating DDL/DML/PRAGMA commands and restricting queries to `SELECT` or `WITH` CTEs) paired with SQLite URI read-only connections (`mode=ro`).
-* **Automated Ablation Benchmarking:** Evaluates **Zero-Shot Baseline**, **Few-Shot Only**, and **Full Self-Healing Agent** configurations across Easy, Medium, and Hard queries using Execution Accuracy (EX).
+* **Deterministic Numeric Grounding:** Pre-formats floating-point values (`1,234.56`) in Python before passing result rows to the natural-language summarizer to prevent decimal or comma hallucinations.
+* **4-Stage Ablation Benchmarking:** Evaluates **Zero-Shot Baseline**, **Few-Shot Only**, **Syntax Self-Healing**, and **Semantic Self-Healing** configurations across Easy, Medium, and Hard queries using Execution Accuracy (EX).
 
 ---
 
@@ -54,13 +57,25 @@ Natural Language Question
 
 ```text
 Text-to-SQL Query Agent/
-├── agent.py                 # Core TextToSQLAgent, FewShotRetriever, guardrails, and LLM connectors
-├── app.py                   # Interactive Streamlit web dashboard with charts and execution traces
-├── evaluate.py              # 3-configuration ablation benchmark & Execution Accuracy evaluator
-├── eval_dataset.json        # Curated NL-to-SQL dataset split into 'few_shot_pool' and 'eval_test'
-├── schema_context.txt       # Annotated SQLite DDL schema, sample values, and domain business rules
-├── ecommerce.db             # Relational SQLite database (customers, orders, products, reviews, etc.)
-└── benchmark_results.json   # Generated per-question execution traces and ablation metrics
+├── app.py                        # Interactive Streamlit web dashboard with charts and execution traces
+├── README.md                     # Project documentation and setup guide
+├── requirements.txt              # Python dependencies
+├── src/
+│   ├── __init__.py               # Package exports
+│   └── agent.py                  # Core TextToSQLAgent, FewShotRetriever, semantic audit & LLM connectors
+├── data/
+│   ├── ecommerce.db              # Reproducible 7-table SQLite database (seed=42)
+│   ├── schema_context.txt        # Annotated SQLite DDL schema, sample values, and categorical enums
+│   └── eval_dataset.json         # 34 curated NL-to-SQL pairs (16 few_shot_pool / 18 eval_test)
+├── scripts/
+│   ├── build_db.py               # Generates data/ecommerce.db and data/schema_context.txt
+│   ├── validate_gold.py          # Verifies all 34 ground-truth SQL queries execute cleanly
+│   ├── evaluate.py               # 4-configuration ablation benchmark & Execution Accuracy evaluator
+│   └── query.py                  # Quick read-only SQLite scratchpad script
+├── results/
+│   └── benchmark_results.json    # Generated per-question execution traces and ablation metrics
+└── docs/
+    └── Technical Report.docx     # Formatted project architecture and benchmark report
 ```
 
 ---
@@ -73,7 +88,7 @@ Text-to-SQL Query Agent/
 
 ### 2. Install Python Dependencies
 ```bash
-pip install numpy pandas requests sentence-transformers streamlit google-genai
+pip install -r requirements.txt
 ```
 
 ### 3. Pull the Local Coder Model
@@ -89,6 +104,13 @@ ollama run qwen2.5-coder:3b "SELECT 1;"
 $env:GEMINI_API_KEY="your_api_key_here"
 ```
 
+### 4. Build & Validate the Database
+Generate `data/ecommerce.db` (if not already built) and verify all 34 ground-truth queries in `data/eval_dataset.json`:
+```bash
+python scripts/build_db.py
+python scripts/validate_gold.py
+```
+
 ---
 
 ## 🚀 Usage
@@ -102,28 +124,30 @@ streamlit run app.py
 
 Open `http://localhost:8501` in your browser to:
 * Ask natural-language business questions and inspect the generated SQL and dataframe results.
+* Toggle **Dynamic Few-Shot Retrieval**, **Self-Healing Max Attempts**, and **Semantic Business-Rule Audit** in the sidebar.
 * View auto-generated bar charts for grouped aggregations and time-series queries.
 * Inspect the **Self-Healing Trace**, **Retrieved Few-Shots** (with cosine similarity scores), and **Schema Context** tabs.
 
-### 2. Run the Ablation Benchmark
-Evaluate all three agent configurations on the held-out `eval_test` split:
+### 2. Run the 4-Configuration Ablation Benchmark
+Evaluate all four agent configurations across the 18 held-out `eval_test` queries (`72` total runs):
 ```bash
-python evaluate.py
+python scripts/evaluate.py
 ```
-This prints a comparative Execution Accuracy table across **Easy**, **Medium**, and **Hard** difficulty tiers and exports detailed per-query traces to `benchmark_results.json`.
+This prints a comparative Execution Accuracy table across **Easy**, **Medium**, and **Hard** difficulty tiers (`1_Zero_Shot_Baseline`, `2_Few_Shot_Only`, `3_Syntax_Self_Healing`, `4_Semantic_Self_Healing`) and exports detailed per-query traces to `results/benchmark_results.json`.
 
 ### 3. Programmatic Python Usage
 ```python
-from agent import TextToSQLAgent, make_ollama_llm
+from src.agent import TextToSQLAgent, make_ollama_llm
 
-llm = make_ollama_llm(model="qwen2.5-coder:3b")
+llm = make_ollama_llm(model="qwen2.5-coder:3b", num_predict=700)
 agent = TextToSQLAgent(
-    db_path="ecommerce.db",
-    schema_path="schema_context.txt",
-    dataset_path="eval_dataset.json",
+    db_path="data/ecommerce.db",
+    schema_path="data/schema_context.txt",
+    dataset_path="data/eval_dataset.json",
     llm_fn=llm,
-    top_k=3,
+    top_k=2,
     max_retries=3,
+    enable_semantic_audit=True,
 )
 
 result = agent.ask(
@@ -145,4 +169,5 @@ print("Summary:", result.natural_language_answer)
 | :--- | :--- |
 | **Multi-Join Aggregation & Retrieval** | *"What is the total gross revenue for each product category from delivered orders?"* |
 | **Time-Series & Auto-Charting** | *"Show the monthly order count for all orders placed in 2025."* |
+| **Window Functions & Ranking** | *"Rank the top 3 highest-revenue products within each department based on delivered orders."* |
 | **Self-Healing Error Recovery** | *"Calculate each supplier's total profit on delivered orders using cost_price from order_items."* |

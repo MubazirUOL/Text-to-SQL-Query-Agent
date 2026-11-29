@@ -38,7 +38,8 @@ SCHEMA_BUSINESS_RULES = """-- Business & SQLite Rules:
 -- 3. For share/percentage of total across groups, use a window function: ROUND(100.0 * metric / SUM(metric) OVER (), 2).
 -- 4. When self-joining order_items (oi1, oi2), join products twice (p1 and p2) for each product_id.
 -- 5. Filter WHERE o.status = 'Delivered' whenever a question asks about delivered revenue, sales, or profit.
--- 6. To compare a row against a group average (e.g., unit_price > category average), use a correlated subquery in WHERE, NOT HAVING without GROUP BY."""
+-- 6. To compare a row against a group average (e.g., unit_price > category average), use a correlated subquery in WHERE, NOT HAVING without GROUP BY.
+-- 7. If a question asks for "top" or "best" entity without specifying a metric (e.g., "top category"), rank by total gross delivered revenue: SUM(oi.quantity * oi.unit_price_at_purchase) WHERE o.status = 'Delivered'."""
 
 
 @dataclass
@@ -318,10 +319,23 @@ class TextToSQLAgent:
     def _build_repair_prompt(self, base_prompt: str, trace: List[AttemptRecord]) -> str:
         history_blocks = []
         for rec in trace:
+            extra_hint = ""
+            if rec.error:
+                err_lower = rec.error.lower()
+                if "no such column" in err_lower:
+                    extra_hint = (
+                        "\nHint: You referenced a column on the wrong table alias or forgot a JOIN. "
+                        "Check the DDL above to see which table owns that column, add the required JOIN(s), "
+                        "and include a GROUP BY clause if using COUNT/SUM."
+                    )
+                elif "misuse of aggregate" in err_lower:
+                    extra_hint = (
+                        "\nHint: Aggregate functions (COUNT, SUM, AVG) cannot appear inside WHERE or without a proper GROUP BY."
+                    )
             history_blocks.append(
                 f"--- Failed Attempt {rec.attempt} ---\n"
                 f"Generated SQL:\n{rec.sql}\n"
-                f"Issue Detected:\n{rec.error}"
+                f"Issue Detected:\n{rec.error}{extra_hint}"
             )
         return (
             f"{base_prompt}\n\n"
