@@ -39,7 +39,8 @@ SCHEMA_BUSINESS_RULES = """-- Business & SQLite Rules:
 -- 4. When self-joining order_items (oi1, oi2), join products twice (p1 and p2) for each product_id.
 -- 5. Filter WHERE o.status = 'Delivered' whenever a question asks about delivered revenue, sales, or profit.
 -- 6. To compare a row against a group average (e.g., unit_price > category average), use a correlated subquery in WHERE, NOT HAVING without GROUP BY.
--- 7. If a question asks for "top" or "best" entity without specifying a metric (e.g., "top category"), rank by total gross delivered revenue: SUM(oi.quantity * oi.unit_price_at_purchase) WHERE o.status = 'Delivered'."""
+-- 7. If a question asks for "top" or "best" entity without specifying a metric (e.g., "top category"), rank by total gross delivered revenue: SUM(oi.quantity * oi.unit_price_at_purchase) WHERE o.status = 'Delivered'.
+-- 8. SQLite has NO QUARTER() function. Filter quarters using strftime('%m', col): Q1=('01','02','03'), Q2=('04','05','06'), Q3=('07','08','09'), Q4=('10','11','12')."""
 
 
 @dataclass
@@ -72,6 +73,7 @@ class FewShotRetriever:
         dataset_path: str = DEFAULT_DATASET_PATH,
         model_name: str = "all-MiniLM-L6-v2",
     ):
+        self.dataset_path = dataset_path
         with open(dataset_path, "r", encoding="utf-8") as f:
             full_data = json.load(f)
 
@@ -86,8 +88,40 @@ class FewShotRetriever:
             os.environ["TRANSFORMERS_OFFLINE"] = "0"
             self.encoder = SentenceTransformer(model_name)
 
+        self._rebuild_index()
+
+    def _rebuild_index(self) -> None:
         questions = [item["question"] for item in self.pool]
         self.embeddings = self.encoder.encode(questions, normalize_embeddings=True)
+
+    def add_verified_example(
+        self, question: str, sql: str, difficulty: str = "Medium"
+    ) -> str:
+        """Saves a human-verified (question, sql) pair to few_shot_pool and updates the index."""
+        with open(self.dataset_path, "r", encoding="utf-8") as f:
+            full_data = json.load(f)
+
+        existing_ids = {item.get("id", "") for item in full_data}
+        idx = 1
+        while f"FH_FB_{idx:02d}" in existing_ids:
+            idx += 1
+        new_id = f"FH_FB_{idx:02d}"
+
+        new_entry = {
+            "id": new_id,
+            "split": "few_shot_pool",
+            "difficulty": difficulty,
+            "question": question.strip(),
+            "sql": sql.strip(),
+        }
+        full_data.append(new_entry)
+
+        with open(self.dataset_path, "w", encoding="utf-8") as f:
+            json.dump(full_data, f, indent=2)
+
+        self.pool.append(new_entry)
+        self._rebuild_index()
+        return new_id
 
     def retrieve(self, query: str, top_k: int = 2) -> List[Dict[str, Any]]:
         query_vec = self.encoder.encode([query], normalize_embeddings=True)[0]
@@ -112,11 +146,19 @@ class FewShotRetriever:
 def make_ollama_llm(
     model: str = "qwen2.5-coder:3b",
     base_url: str = "http://localhost:11434",
-    num_predict: int = 700,
+    num_predict: int = 450,
+    stop: Optional[List[str]] = None,
 ) -> Callable[[str, float], str]:
     """Returns a callable LLM function backed by a local Ollama server."""
 
     def call_ollama(prompt: str, temperature: float = 0.0) -> str:
+        options: Dict[str, Any] = {
+            "temperature": temperature,
+            "num_predict": num_predict,
+        }
+        if stop:
+            options["stop"] = stop
+
         response = requests.post(
             f"{base_url}/api/generate",
             json={
@@ -124,10 +166,7 @@ def make_ollama_llm(
                 "prompt": prompt,
                 "stream": False,
                 "keep_alive": "30m",
-                "options": {
-                    "temperature": temperature,
-                    "num_predict": num_predict,
-                },
+                "options": options,
             },
             timeout=300,
         )
@@ -172,7 +211,7 @@ class TextToSQLAgent:
         self.top_k = top_k
         self.max_retries = max_retries
         self.enable_semantic_audit = enable_semantic_audit
-        self.llm_fn = llm_fn or make_ollama_llm()
+        self.llm_fn = llm_fn or make_ollama_llm(stop=[";", "```"])
         self.schema_context = self._load_schema(schema_path)
         self.retriever = FewShotRetriever(dataset_path=dataset_path)
 
@@ -182,6 +221,19 @@ class TextToSQLAgent:
             return self.llm_fn(prompt, temperature)
         except TypeError:
             return self.llm_fn(prompt)
+
+    def _get_db_date_range_note(self) -> str:
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            row = conn.execute(
+                "SELECT MIN(DATE(order_date)), MAX(DATE(order_date)) FROM orders;"
+            ).fetchone()
+            conn.close()
+            if row and row[0] and row[1]:
+                return f"-- Database Date Coverage: orders.order_date spans {row[0]} to {row[1]}."
+        except sqlite3.Error:
+            pass
+        return ""
 
     def _load_schema(self, schema_path: str) -> str:
         if os.path.exists(schema_path):
@@ -200,7 +252,9 @@ class TextToSQLAgent:
             conn.close()
             raw_schema = "\n\n".join(blocks)
 
-        return f"{SCHEMA_BUSINESS_RULES}\n\n{raw_schema}"
+        date_note = self._get_db_date_range_note()
+        header = f"{SCHEMA_BUSINESS_RULES}\n{date_note}".strip()
+        return f"{header}\n\n{raw_schema}"
 
     @staticmethod
     def _clean_sql(raw_output: str) -> str:
@@ -234,26 +288,14 @@ class TextToSQLAgent:
         q_lower = question.lower()
         sql_upper = sql.upper()
 
-        # 1. Unexpected empty result set
-        allows_empty = any(
-            w in q_lower
-            for w in ["zero", "never", "no ", "none", "without", "0 ", "inactive", "churned"]
-        )
-        if len(rows) == 0 and not allows_empty:
-            return (
-                "Semantic Audit Warning: Query executed with 0 rows. Check exact string casing "
-                "(e.g., 'Delivered', 'Platinum', 'Electronics'), date filters (strftime('%Y', ...)), "
-                "or overly restrictive JOIN/WHERE conditions."
-            )
-
-        # 2. Missing 'Delivered' status filter when question asks for delivered metrics
+        # 1. Missing 'Delivered' status filter when question asks for delivered metrics
         if "delivered" in q_lower and "'DELIVERED'" not in sql_upper:
             return (
                 "Semantic Audit Warning: The question asks specifically about delivered orders, "
                 "but the SQL is missing `WHERE o.status = 'Delivered'`."
             )
 
-        # 3. Treating flat dollar discount_amount as a percentage
+        # 2. Treating flat dollar discount_amount as a percentage
         if re.search(r"1\s*-\s*(?:\w+\.)?discount_amount", sql, re.IGNORECASE) or re.search(
             r"discount_amount\s*/\s*100", sql, re.IGNORECASE
         ):
@@ -262,7 +304,7 @@ class TextToSQLAgent:
                 "Subtract `o.discount_amount` directly instead of multiplying by `(1 - discount_amount)`."
             )
 
-        # 4. Subtracting order-level discount_amount directly on joined order_items without CTE/order grouping
+        # 3. Subtracting order-level discount_amount directly on joined order_items without CTE/order grouping
         if (
             "DISCOUNT_AMOUNT" in sql_upper
             and "ORDER_ITEMS" in sql_upper
@@ -274,18 +316,31 @@ class TextToSQLAgent:
                 "grouped by `o.order_id` inside a CTE first."
             )
 
-        # 5. Share / percentage of total across groups missing window function OVER ()
+        # 4. Share / percentage of total across groups missing window function OVER ()
         if ("share" in q_lower or "percentage of total" in q_lower) and "OVER" not in sql_upper:
             return (
                 "Semantic Audit Warning: Calculating share/percentage of total requires a window function "
                 "denominator: `ROUND(100.0 * metric / SUM(metric) OVER (), 2)`."
             )
 
-        # 6. Using HAVING with an aggregate when there is no GROUP BY (e.g., comparing unit_price > AVG(unit_price))
+        # 5. Using HAVING with an aggregate when there is no GROUP BY
         if "HAVING" in sql_upper and "GROUP BY" not in sql_upper:
             return (
                 "Semantic Audit Warning: `HAVING` cannot be used without `GROUP BY`. To compare a row value "
                 "against a category/group average, use a correlated subquery in `WHERE`."
+            )
+
+        # 6. Unexpected empty result set (skip retry if query already uses valid strftime/LIKE filters
+        #    so out-of-range dates like 2026 return immediately instead of wasting 2 extra LLM calls)
+        allows_empty = any(
+            w in q_lower
+            for w in ["zero", "never", "no ", "none", "without", "0 ", "inactive", "churned"]
+        )
+        has_date_filter = "STRFTIME" in sql_upper or "ORDER_DATE" in sql_upper
+        if len(rows) == 0 and not allows_empty and not has_date_filter:
+            return (
+                "Semantic Audit Warning: Query executed with 0 rows. Check exact string casing "
+                "(e.g., 'Delivered', 'Platinum', 'Electronics') or overly restrictive JOIN/WHERE conditions."
             )
 
         return None
@@ -307,7 +362,7 @@ class TextToSQLAgent:
             "into a single, accurate SQLite query using ONLY the tables and columns in the schema below.\n\n"
             "Rules:\n"
             "1. Output ONLY raw executable SQLite SQL—no markdown fences, no explanations.\n"
-            "2. Use SQLite date functions such as strftime('%Y', col) or julianday(col).\n"
+            "2. Use SQLite date functions such as strftime('%Y', col) or julianday(col). SQLite has NO QUARTER() function.\n"
             "3. Match exact categorical string values shown in the schema comments.\n"
             "4. Follow all Business & SQLite Rules listed at the top of the schema.\n"
             "5. Include deterministic ORDER BY tie-breakers when ranking or limiting rows.\n\n"
@@ -331,6 +386,10 @@ class TextToSQLAgent:
                 elif "misuse of aggregate" in err_lower:
                     extra_hint = (
                         "\nHint: Aggregate functions (COUNT, SUM, AVG) cannot appear inside WHERE or without a proper GROUP BY."
+                    )
+                elif "no such function: quarter" in err_lower:
+                    extra_hint = (
+                        "\nHint: SQLite does NOT have a QUARTER() function. Use strftime('%m', order_date) IN ('07','08','09') for Q3, etc."
                     )
             history_blocks.append(
                 f"--- Failed Attempt {rec.attempt} ---\n"
@@ -369,9 +428,16 @@ class TextToSQLAgent:
         return formatted_rows
 
     def _summarize_answer(self, question: str, sql: str, columns: List[str], rows: List[tuple]) -> str:
+        # Fast deterministic response when 0 rows or all-NULL aggregate rows are returned
+        if not rows or all(all(cell is None for cell in row) for row in rows):
+            return (
+                "No matching records were found in the database for that query or time period "
+                "(check the database date range in the Schema Context tab)."
+            )
+
         preview_rows = self._format_rows_for_summary(rows[:15])
         prompt = (
-            "Summarize the SQL query result in 1-3 clear, concise sentences answering the user's question. "
+            "Summarize the SQL query result in 1-2 clear, concise sentences answering the user's question. "
             "Copy numbers verbatim from the rows without altering decimal places or comma positions.\n\n"
             f"Question: {question}\n"
             f"Executed SQL: {sql}\n"
@@ -397,7 +463,6 @@ class TextToSQLAgent:
 
         for attempt in range(1, retries + 1):
             prompt = base_prompt if attempt == 1 else self._build_repair_prompt(base_prompt, trace)
-            # Bump temperature on retries so the model explores alternative joins/syntax after an error
             temp = 0.0 if attempt == 1 else 0.35
             raw_response = self._call_llm(prompt, temperature=temp)
             sql = self._clean_sql(raw_response)
@@ -447,7 +512,7 @@ class TextToSQLAgent:
 
 
 if __name__ == "__main__":
-    llm = make_ollama_llm(model="qwen2.5-coder:3b")
+    llm = make_ollama_llm(model="qwen2.5-coder:3b", stop=[";", "```"])
 
     agent = TextToSQLAgent(
         db_path=DEFAULT_DB_PATH,

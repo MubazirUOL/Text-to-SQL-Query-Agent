@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import time
 from pathlib import Path
 import pandas as pd
 import streamlit as st
@@ -32,7 +33,8 @@ def load_agent(
     if backend == "Gemini API":
         llm_fn = make_gemini_llm(model=model_name, api_key=api_key or None)
     else:
-        llm_fn = make_ollama_llm(model=model_name, num_predict=700)
+        # Stop sequences halt token generation as soon as the SQL statement finishes
+        llm_fn = make_ollama_llm(model=model_name, num_predict=450, stop=[";", "```"])
 
     return TextToSQLAgent(
         db_path=DB_PATH,
@@ -45,15 +47,19 @@ def load_agent(
     )
 
 
-def get_table_stats(db_path: str) -> pd.DataFrame:
+@st.cache_data
+def get_table_stats(db_path: str) -> tuple[pd.DataFrame, str]:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     tables = ["customers", "categories", "suppliers", "products", "orders", "order_items", "reviews"]
     stats = []
     for t in tables:
         cnt = conn.execute(f"SELECT COUNT(*) FROM {t};").fetchone()[0]
         stats.append({"Table": t, "Rows": cnt})
+    min_dt, max_dt = conn.execute(
+        "SELECT MIN(DATE(order_date)), MAX(DATE(order_date)) FROM orders;"
+    ).fetchone()
     conn.close()
-    return pd.DataFrame(stats)
+    return pd.DataFrame(stats), f"{min_dt} to {max_dt}"
 
 
 # --- Sidebar Configuration ---
@@ -74,12 +80,14 @@ with st.sidebar:
     top_k = st.slider("Retrieved Examples (top_k)", min_value=1, max_value=5, value=2, disabled=not use_few_shot)
     max_retries = st.slider("Self-Healing Max Attempts", min_value=1, max_value=4, value=3)
     enable_semantic_audit = st.toggle("Enable Semantic Business-Rule Audit", value=True, disabled=max_retries <= 1)
-    generate_summary = st.toggle("Generate Natural Language Answer", value=True)
+    generate_summary = st.toggle("Generate Natural Language Answer (adds 1 LLM call)", value=False)
 
     st.divider()
     st.subheader("🗄️ Database Overview")
     if os.path.exists(DB_PATH):
-        st.dataframe(get_table_stats(DB_PATH), hide_index=True, width="stretch")
+        stats_df, date_span = get_table_stats(DB_PATH)
+        st.caption(f"📅 Order Date Range: **{date_span}**")
+        st.dataframe(stats_df, hide_index=True, width="stretch")
     else:
         st.error("data/ecommerce.db not found. Run scripts/build_db.py first.")
 
@@ -91,6 +99,7 @@ st.caption("Semantic Few-Shot Retrieval (`all-MiniLM-L6-v2`) + Read-Only SQLite 
 preset_questions = [
     "Custom question...",
     "What is the total gross revenue for each product category from delivered orders?",
+    "Show Q3 2025 delivered gross revenue by product category.",
     "Rank the top 3 highest-revenue products within each department based on delivered orders.",
     "What is the cancellation and return rate percentage for each customer country?",
     "Which 5 product pairs are most frequently bought together in the same order?",
@@ -109,6 +118,7 @@ question = st.text_area(
 run_clicked = st.button("🚀 Run Text-to-SQL Agent", type="primary", width="stretch")
 
 if run_clicked and question.strip():
+    t0 = time.perf_counter()
     with st.spinner("Retrieving similar examples, generating SQL, and executing safely..."):
         agent = load_agent(
             backend,
@@ -124,16 +134,76 @@ if run_clicked and question.strip():
             max_retries=max_retries,
             generate_summary=generate_summary,
         )
+    elapsed_sec = time.perf_counter() - t0
+    st.session_state["last_result"] = result
+    st.session_state["last_elapsed"] = elapsed_sec
+    st.session_state["feedback_saved"] = None
 
-    # --- Top Status Metrics ---
-    m1, m2, m3, m4 = st.columns(4)
+elif run_clicked:
+    st.warning("Please enter a question first.")
+
+# --- Render Persisted Result & Human-in-the-Loop Feedback ---
+if "last_result" in st.session_state:
+    result = st.session_state["last_result"]
+    elapsed_sec = st.session_state.get("last_elapsed", 0.0)
+
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Execution Status", "✅ Success" if result.success else "❌ Failed")
     m2.metric("Attempts Used", f"{result.attempts_used} / {max_retries}")
     m3.metric("Retrieved Examples", len(result.retrieved_examples))
     m4.metric("Rows Returned", len(result.rows) if result.success else 0)
+    m5.metric("Latency", f"{elapsed_sec:.1f}s")
 
     if result.success and result.natural_language_answer:
         st.info(f"**Answer:** {result.natural_language_answer}")
+
+    # --- Human-in-the-Loop Feedback Bar ---
+    with st.container(border=True):
+        st.markdown("**🎯 Teach the Agent (Human-in-the-Loop Few-Shot Memory)**")
+        fb_col1, fb_col2, fb_col3 = st.columns([1, 1, 2])
+
+        with fb_col1:
+            if st.button("👍 Answer is Correct", disabled=not result.success, width="stretch"):
+                agent = load_agent(
+                    backend, model_name, api_key, top_k, max_retries,
+                    enable_semantic_audit if max_retries > 1 else False,
+                )
+                new_id = agent.retriever.add_verified_example(
+                    question=result.question,
+                    sql=result.final_sql,
+                    difficulty="Medium",
+                )
+                st.session_state["feedback_saved"] = (
+                    f"Saved to `few_shot_pool` as **{new_id}**! Similar future queries will use this SQL automatically."
+                )
+
+        with fb_col2:
+            show_correction = st.toggle("👎 Answer is Wrong (Teach Fix)", value=False)
+
+        with fb_col3:
+            if st.session_state.get("feedback_saved"):
+                st.success(st.session_state["feedback_saved"])
+
+        if show_correction:
+            corrected_sql = st.text_area(
+                "Paste or edit the correct SQLite query below to save it into `few_shot_pool`:",
+                value=result.final_sql,
+                height=120,
+                key="correction_sql_box",
+            )
+            diff_choice = st.selectbox("Query Complexity Tier", ["Easy", "Medium", "Hard"], index=1)
+            if st.button("💾 Save Corrected SQL to Few-Shot Memory", type="primary"):
+                if corrected_sql.strip():
+                    agent = load_agent(
+                        backend, model_name, api_key, top_k, max_retries,
+                        enable_semantic_audit if max_retries > 1 else False,
+                    )
+                    new_id = agent.retriever.add_verified_example(
+                        question=result.question,
+                        sql=corrected_sql.strip(),
+                        difficulty=diff_choice,
+                    )
+                    st.success(f"Saved corrected SQL as **{new_id}** in `data/eval_dataset.json` (`few_shot_pool`)!")
 
     # --- Multi-Tab Agent Inspection ---
     tab_results, tab_trace, tab_retrieval, tab_schema = st.tabs(
@@ -149,7 +219,6 @@ if run_clicked and question.strip():
             st.subheader(f"Result Table ({len(df)} rows)")
             st.dataframe(df, width="stretch", hide_index=True)
 
-            # Automatic chart rendering when output has 1 label column + >=1 numeric column
             if len(df) > 1 and len(df.columns) >= 2:
                 numeric_cols = df.select_dtypes(include=["number"]).columns.tolist()
                 non_numeric_cols = [c for c in df.columns if c not in numeric_cols]
@@ -185,6 +254,3 @@ if run_clicked and question.strip():
         if os.path.exists(SCHEMA_PATH):
             with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
                 st.code(f.read(), language="sql")
-
-elif run_clicked:
-    st.warning("Please enter a question first.")

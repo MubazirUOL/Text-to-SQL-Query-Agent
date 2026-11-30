@@ -250,5 +250,54 @@
     "split": "few_shot_pool",
     "question": "Calculate the total gross profit and percentage share of total profit for each department from delivered orders.",
     "sql": "WITH dept_profit AS (SELECT c.department, SUM((oi.unit_price_at_purchase - p.cost_price) * oi.quantity) AS gross_profit FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' GROUP BY c.department) SELECT department, ROUND(gross_profit, 2) AS gross_profit, ROUND(100.0 * gross_profit / SUM(gross_profit) OVER (), 2) AS profit_share_pct FROM dept_profit ORDER BY gross_profit DESC, department ASC;"
+  },
+  {
+    "id": "FH_FB_01",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is most sold category?",
+    "sql": "SELECT c.category_name, SUM(oi.quantity) AS total_sold_quantity FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' GROUP BY c.category_name ORDER BY total_sold_quantity DESC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_02",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is most sold category?",
+    "sql": "SELECT c.category_name, SUM(oi.quantity) AS total_sold_quantity FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' GROUP BY c.category_name ORDER BY total_sold_quantity DESC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_03",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is most sold category?",
+    "sql": "SELECT c.category_name, SUM(oi.quantity) AS total_sold_quantity FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' GROUP BY c.category_name ORDER BY total_sold_quantity DESC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_04",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is my top rated product?",
+    "sql": "SELECT p.product_id, p.product_name, AVG(r.rating) AS avg_rating FROM products p JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id JOIN reviews r ON p.product_id = r.product_id WHERE o.status = 'Delivered' GROUP BY p.product_id, p.product_name ORDER BY avg_rating DESC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_05",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is my least rated product?",
+    "sql": "SELECT p.product_id, p.product_name, AVG(r.rating) AS avg_rating FROM products p JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id JOIN reviews r ON p.product_id = r.product_id WHERE o.status = 'Delivered' GROUP BY p.product_id, p.product_name ORDER BY avg_rating ASC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_06",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What is my least rated product?",
+    "sql": "SELECT p.product_id, p.product_name, AVG(r.rating) AS avg_rating FROM products p JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id JOIN reviews r ON p.product_id = r.product_id WHERE o.status = 'Delivered' GROUP BY p.product_id, p.product_name ORDER BY avg_rating ASC LIMIT 1"
+  },
+  {
+    "id": "FH_FB_07",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "What are my top 10 products?",
+    "sql": "SELECT p.product_id, p.product_name, SUM(oi.quantity * oi.unit_price_at_purchase) AS total_revenue FROM products p JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id WHERE o.status = 'Delivered' GROUP BY p.product_id, p.product_name ORDER BY total_revenue DESC LIMIT 10"
   }
 ]
