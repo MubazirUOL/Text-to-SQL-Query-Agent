@@ -1,6 +1,6 @@
 # 🔍 Self-Healing Text-to-SQL Query Agent
 
-A production-oriented **Text-to-SQL Query Agent** that translates natural-language business questions into safe, executable SQLite queries. Built with **semantic few-shot retrieval**, **syntax + semantic self-healing retries**, **read-only SQL security guardrails**, and an **interactive Streamlit analytics dashboard**.
+A production-oriented **Text-to-SQL Query Agent** that translates natural-language business questions into safe, executable SQLite queries. Built with **semantic few-shot retrieval**, **syntax + semantic self-healing retries**, **human-in-the-loop few-shot memory**, **read-only SQL security guardrails**, and an **interactive Streamlit analytics dashboard**.
 
 ---
 
@@ -38,15 +38,16 @@ Natural Language Question
   ┌─────────────────┐  ┌─────────────────────────────┐
   │ Self-Healing    │  │ Deterministic Float Grounding│
   │ Error & Critique│  │ + Interactive Table & Chart  │
-  │ Repair Loop     │  │   (Streamlit Web Dashboard)  │
+  │ Repair Loop     │  │ + HITL Few-Shot Memory UI   │
   └─────────────────┘  └─────────────────────────────┘
 ```
 
 ### Key Features
-* **Leak-Free Dynamic Few-Shot Retrieval:** Embeds a 16-query training pool (`few_shot_pool` inside `data/eval_dataset.json`, including complex CTE, window-function, and self-join examples) using `sentence-transformers/all-MiniLM-L6-v2` with offline Hugging Face model pinning (`HF_HUB_OFFLINE=1`) to retrieve the top-$2$ closest examples without contaminating the 18 held-out test queries (`eval_test`).
+* **Leak-Free Dynamic Few-Shot Retrieval:** Embeds a 16+ query training pool (`few_shot_pool` inside `data/eval_dataset.json`, including complex CTE, window-function, and self-join examples) using `sentence-transformers/all-MiniLM-L6-v2` with offline Hugging Face model pinning (`HF_HUB_OFFLINE=1`) to retrieve the top-$2$ closest examples without contaminating the 18 held-out test queries (`eval_test`).
 * **Two-Tier Syntax & Semantic Self-Healing:**
-  * **Syntax & Schema Repair:** Catches `sqlite3.Error` exceptions and feeds the failed SQL alongside the database traceback back into the LLM with bumped temperature ($T = 0.35$) across up to 3 attempts.
+  * **Syntax & Schema Repair:** Catches `sqlite3.Error` exceptions and empty/fence-truncated generations, feeding the failed SQL and traceback back into the LLM with bumped temperature ($T = 0.35$) and a `700`-token budget across up to 3 attempts.
   * **Deterministic Business-Rule Audit (`_audit_semantics`):** Inspects executed queries on earlier attempts to catch silent logic flaws before returning—including unexpected `0`-row outputs, missing `status = 'Delivered'` filters, join-duplicated order discounts (`discount_amount`), missing `OVER ()` window denominators, and invalid `HAVING` clauses without `GROUP BY`.
+* **Human-in-the-Loop (HITL) Few-Shot Memory:** Interactive feedback controls in the Streamlit dashboard allow users to verify accurate responses or submit corrected SQL queries directly into `few_shot_pool` in `data/eval_dataset.json`, immediately re-indexing the in-memory `FewShotRetriever` for future queries.
 * **Defense-in-Depth Read-Only Security:** Enforces regex validation (blocking mutating DDL/DML/PRAGMA commands and restricting queries to `SELECT` or `WITH` CTEs) paired with SQLite URI read-only connections (`mode=ro`).
 * **Deterministic Numeric Grounding:** Pre-formats floating-point values (`1,234.56`) in Python before passing result rows to the natural-language summarizer to prevent decimal or comma hallucinations.
 * **4-Stage Ablation Benchmarking:** Evaluates **Zero-Shot Baseline**, **Few-Shot Only**, **Syntax Self-Healing**, and **Semantic Self-Healing** configurations across Easy, Medium, and Hard queries using Execution Accuracy (EX).
@@ -57,7 +58,7 @@ Natural Language Question
 
 ```text
 Text-to-SQL Query Agent/
-├── app.py                        # Interactive Streamlit web dashboard with charts and execution traces
+├── app.py                        # Interactive Streamlit dashboard with charts, traces & HITL memory
 ├── README.md                     # Project documentation and setup guide
 ├── requirements.txt              # Python dependencies
 ├── src/
@@ -66,10 +67,10 @@ Text-to-SQL Query Agent/
 ├── data/
 │   ├── ecommerce.db              # Reproducible 7-table SQLite database (seed=42)
 │   ├── schema_context.txt        # Annotated SQLite DDL schema, sample values, and categorical enums
-│   └── eval_dataset.json         # 34 curated NL-to-SQL pairs (16 few_shot_pool / 18 eval_test)
+│   └── eval_dataset.json         # Curated NL-to-SQL pairs (16+ few_shot_pool / 18 eval_test)
 ├── scripts/
 │   ├── build_db.py               # Generates data/ecommerce.db and data/schema_context.txt
-│   ├── validate_gold.py          # Verifies all 34 ground-truth SQL queries execute cleanly
+│   ├── validate_gold.py          # Verifies all ground-truth SQL queries execute cleanly
 │   ├── evaluate.py               # 4-configuration ablation benchmark & Execution Accuracy evaluator
 │   └── query.py                  # Quick read-only SQLite scratchpad script
 ├── results/
@@ -105,7 +106,7 @@ $env:GEMINI_API_KEY="your_api_key_here"
 ```
 
 ### 4. Build & Validate the Database
-Generate `data/ecommerce.db` (if not already built) and verify all 34 ground-truth queries in `data/eval_dataset.json`:
+Generate `data/ecommerce.db` (if not already built) and verify all ground-truth queries in `data/eval_dataset.json`:
 ```bash
 python scripts/build_db.py
 python scripts/validate_gold.py
@@ -125,6 +126,7 @@ streamlit run app.py
 Open `http://localhost:8501` in your browser to:
 * Ask natural-language business questions and inspect the generated SQL and dataframe results.
 * Toggle **Dynamic Few-Shot Retrieval**, **Self-Healing Max Attempts**, and **Semantic Business-Rule Audit** in the sidebar.
+* Teach the agent new query patterns in real time using the **Human-in-the-Loop Few-Shot Memory** panel (`👍 Answer is Correct` / `👎 Answer is Wrong (Teach Fix)`).
 * View auto-generated bar charts for grouped aggregations and time-series queries.
 * Inspect the **Self-Healing Trace**, **Retrieved Few-Shots** (with cosine similarity scores), and **Schema Context** tabs.
 

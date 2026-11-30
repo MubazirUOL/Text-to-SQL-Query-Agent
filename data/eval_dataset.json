@@ -299,5 +299,19 @@
     "difficulty": "Medium",
     "question": "What are my top 10 products?",
     "sql": "SELECT p.product_id, p.product_name, SUM(oi.quantity * oi.unit_price_at_purchase) AS total_revenue FROM products p JOIN order_items oi ON p.product_id = oi.product_id JOIN orders o ON oi.order_id = o.order_id WHERE o.status = 'Delivered' GROUP BY p.product_id, p.product_name ORDER BY total_revenue DESC LIMIT 10"
+  },
+  {
+    "id": "FH_FB_08",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "Show Q3 2025 delivered gross revenue by product category.",
+    "sql": "SELECT c.category_name, ROUND(SUM(oi.quantity * oi.unit_price_at_purchase), 2) AS gross_revenue FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN products p ON oi.product_id = p.product_id JOIN categories c ON p.category_id = c.category_id WHERE o.status = 'Delivered' AND strftime('%m', o.order_date) BETWEEN '07' AND '09' GROUP BY c.category_id, c.category_name ORDER BY gross_revenue DESC, c.category_name ASC"
+  },
+  {
+    "id": "FH_FB_09",
+    "split": "few_shot_pool",
+    "difficulty": "Medium",
+    "question": "Which supplier delivers what categories?",
+    "sql": "SELECT DISTINCT s.supplier_name, c.category_name\nFROM suppliers s\nJOIN products p ON s.supplier_id = p.supplier_id\nJOIN categories c ON p.category_id = c.category_id\nORDER BY s.supplier_name ASC, c.category_name ASC"
   }
 ]
